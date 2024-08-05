@@ -1,5 +1,6 @@
 # ERD 설계 V1(2024.08.05)
 ## ERD
+![image](https://github.com/user-attachments/assets/69d9362b-2ebe-4c2e-a131-92d34cfd961d)
 
 ## 고민한 부분
 ### 회원과 수령인 정보, 수령인 정보와 `배송` 정보의 관계
