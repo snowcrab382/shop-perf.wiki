@@ -32,8 +32,8 @@ vUSER = 목표 RPS * API 목표 소요시간 / 단일 테스트당 요청 수 = 
 
 전체적인 비즈니스로직의 흐름에 대한 대략적인 코드는 아래와 같다.
 ```
-@Transactional
 public void order(Request request) {
+  // 트랜잭션 1
   createOrder(request) // request를 토대로 주문, 주문-상품 엔티티 생성
   reduceStock(request.getQuantity()) // quantity만큼 재고 차감. 차감 불가 시 에러 발생(비관적 락)
   PaymentResponse paymentResponse = paymentApproveRequest(request.getPaymentInfo()) // 토스페이먼츠 결제 승인 API 호출. 완료까지 평균 1.5초 소요(mock)
@@ -56,3 +56,56 @@ vUSER : 34
 ![image](https://github.com/user-attachments/assets/6fe027f6-3389-4997-8e1d-7d03427bc010)
 
 
+### 결과 분석
+해당 로직은 사실 테스트하기 이전부터 성능이 나오지 않을 것이라고 예상하고 진행하였다. 따라서 기존 목표 vUSER의 1/3인 34로 테스트를 시도하였고,
+
+테스트는 시작한 지 약 20초만에 중지되었다.
+
+테스트 결과에서 가장 병목이 될만한 지점은 '외부 API 요청'이었다. 테스트마다 실제 토스로 요청을 보낼 수는 없으므로 대략적으로 1~2초 정도의 랜덤한 시간동안 대기하다가 처리되는 mock 메서
+
+드를 생성하여 테스트하였고, 전체 로직이 하나의 트랜잭션으로 묶여있기 때문에 하나의 요청에서 DB 커넥션을 붙잡고 있는 시간이 급격히 길어지고 이는 DB 커넥션 풀(default 10)로 이어져 대부
+
+분의 요청이 실패하게 되는것이다. 이를 검증하기 위해 에러 발생 로그를 확인해보았고, cloudwatch에서 아래와 같은 로그를 확인할 수 있었다.
+
+![image](https://github.com/user-attachments/assets/78524f33-3adb-4d4f-8d30-04aed3276d75)
+
+이러한 문제를 해결하기 위해 고민해본 해결책은 아래와 같다.
+1. DB 커넥션 풀의 max size를 조절한다.
+
+2. 처리되는 데 오랜 시간이 걸리는 외부 API 요청 부분을 별도의 트랜잭션으로 분리하여 하나의 트랜잭션에서 DB 커넥션을 너무 오래 붙잡지 않도록 수정한다.
+
+2가지 해결책 중, DB 커넥션 풀 사이즈를 키우는 것은 근본적인 해결책이 아니라는 판단이 들었다. 단순히 사이즈를 키우게 되면 서버가 scale-out되었을 때 DB에서 허용하는 커넥션 개수를 초과하는 문제가 발생하여 새로운 서버가 동작할 수 없는 상황이 발생할 수 있다. 
+
+따라서 2번 방법을 시도하기로 결정했고, 이를 적용하여 다시 성능테스트를 진행하였다.
+
+## 외부 API 트랜잭션 분리
+
+```
+public void order(Request request) {
+  // 트랜잭션 1
+  createOrder(request) // request를 토대로 주문, 주문-상품 엔티티 생성
+  reduceStock(request.getQuantity()) // quantity만큼 재고 차감. 차감 불가 시 에러 발생(비관적 락)
+
+  // 트랜잭션 X
+  PaymentResponse paymentResponse = paymentApproveRequest(request.getPaymentInfo()) // 토스페이먼츠 결제 승인 API 호출. 완료까지 평균 1.5초 소요(mock)
+
+  // 트랜잭션 2
+  createPayment(paymentResponse) // 결제 승인 결과를 토대로 결제 엔티티 생성
+}
+```
+
+이렇게 외부 API를 요청하는 로직은 트랜잭션을 사용하지 않도록 변경하였고, 결제 요청 전과 후 로직에 대해 각각 트랜잭션을 부여하여 처리하도록 변경하였다.
+
+### 성능 테스트 결과
+
+- 테스트 스펙
+
+WAS : t2.micro 인스턴스 1대
+
+DB : t3.micro RDS 1대
+
+vUSER : 34
+
+- 테스트 결과
+
+### 결과 분석
