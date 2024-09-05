@@ -30,7 +30,7 @@ vUSER = 목표 RPS * API 목표 소요시간 / 단일 테스트당 요청 수 = 
 
 ## 현재 작성된 주문-결제 로직
 
-전체적인 비즈니스로직의 흐름에 대한 대략적인 코드는 아래와 같다.
+전체적인 비즈니스 로직의 흐름에 대한 대략적인 코드는 아래와 같다.
 ```
 public void order(Request request) {
   // 트랜잭션 1
@@ -171,10 +171,18 @@ vUSER : 198
 #로컬 맥 환경 성능 테스트
 
 ## 결제 승인 후작업 비동기 메세지 처리
-- 테스트 결과
+- vUSER 300 테스트 결과
+![image](https://github.com/user-attachments/assets/5d62a2a9-116f-4bb2-9cd0-43896a95e0d8)
+
+
+- vUSER 400 테스트 결과
 ![image](https://github.com/user-attachments/assets/10568eba-9ef7-4b42-9697-006b4228c74b)
 
 ## 결제 승인 후작업 동기 메세지 처리
-- 테스트 결과
+- vUSER 300 테스트 결과
+![image](https://github.com/user-attachments/assets/d96cabe7-cc83-4acb-a5d0-338cfe4d5fae)
+
+
+- vUSER 400 테스트 결과
 ![image](https://github.com/user-attachments/assets/ee0537d4-a3a7-4126-88ee-c747f6ed7e92)
 
