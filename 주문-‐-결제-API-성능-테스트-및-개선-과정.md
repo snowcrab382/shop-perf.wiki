@@ -163,14 +163,78 @@ vUSER : 198
 
 ### 결과 분석
 
+(모니터링 지표 누락)
+지표를 캡쳐하여 업로드 한 이후 페이지를 저장하지 않아 EC2 인스턴스의 지표를 기록할 수 없지만, 결과적으로 scale-out하여 확인한 결과 CPU와 메모리 사용량 모두 최대 40%로 이전처럼 80~90%까지 웃도는 결과가 나오지 않았고 안정적인 지표를 확인할 수 있었다.
+
+반복하는 테스트 과정에서, 이후의 성능 테스트는 클라우드 배포 환경이 아닌 로컬 환경에서 진행하는 방식으로 변경하기로 결정했다.
+이유는 테스트에 사용하는 인스턴스의 성능이 프리티어 기준 너무나 좋지 않은 성능을 내보인다. 심지어 ECS 클러스터 인스턴스에 태스크를 배포하려면 최대 인스턴스 용량의 50%만 사용 가능하기 때문에, WAS가 띄워진 태스크에 할당 가능한 자원은 t2.micro 기준 0.5v CPU, 500MB Memory 이다. 이러한 제약 사항 때문에 WAS를 띄우고 안정화 되는 데 까지 걸리는 시간도 많이 걸리고,  테스트를 진행하는 과정에서 금방 서버의 자원을 최대치로 사용해버리는 문제점이 있었다.
+또한 EC2, RDS모두 버스터 클래스를 사용했는데 이는 CPU가 적정치 이상 사용량이 유지될 경우 credit을 사용하여 일시적으로 해당 작업을 처리하기 때문에 성능 테스트로 측정하는 지표가 무한정 유지될 수 있다는 것을 보장할 수 없었다. credit이 모두 소진되면 작업 성능이 급격히 감소하기 때문에 반복되는 테스트로 인한 credit 소진으로 정상적인 테스트가 불가능하였다.
+
+아래 테스트부터는 다음과 같은 스펙으로 진행한다.
+Mac M2 Pro chip
+- CPU : 10Core
+- RAM : 16GB
 
 
+## 결제 승인 후처리 비동기 EDA 로직으로 전환
+현재까지 구현된 주문-결제 로직은 아래와 같다.
+```
+public void order(Request request) {
+  // 트랜잭션 1
+  createOrder(request) // request를 토대로 주문, 주문-상품 엔티티 생성
+  reduceStock(request.getQuantity()) // quantity만큼 재고 차감. 차감 불가 시 에러 발생(비관적 락)
+
+  // 트랜잭션 X
+  PaymentResponse paymentResponse = paymentApproveRequest(request.getPaymentInfo()) // 토스페이먼츠 결제 승인 API 호출. 완료까지 평균 1.5초 소요(mock)
+
+  // 트랜잭션 2
+  createPayment(paymentResponse) // 결제 승인 결과를 토대로 결제 엔티티 생성
+}
+```
+
+위 로직에서 사용자는 외부 API 승인 결과를 응답받는 것이 굉장히 중요하지만, 결제 승인 이후의 작업에 대해서는 실시간 응답을 받을 필요는 없다. 결제 승인 결과를 응답함으로써 사용자는 결제가 정상적으로 이루어졌는지 판단할 수 있는 반면에 결제 정보가 DB에 저장되고, 주문 상태가 결제 승인으로 변경되는 등의 정보는 사용자별 주문 목록에서 주문을 조회하는 시점에서 필요한 데이터이기 때문에 실시간성을 갖지 않고 비동기적으로 처리되어도 괜찮다는 생각이었다.
+
+따라서 이러한 결제 후처리 작업을 비동기로 처리하기 위해 아래와 같이 스프링 이벤트를 도입하였다.
+```
+public void order(Request request) {
+  // 트랜잭션 1
+  createOrder(request) // request를 토대로 주문, 주문-상품 엔티티 생성
+  reduceStock(request.getQuantity()) // quantity만큼 재고 차감. 차감 불가 시 에러 발생(비관적 락)
+
+  try {
+    // 트랜잭션 X
+    PaymentResponse paymentResponse = paymentApproveRequest(request.getPaymentInfo()) // 토스페이먼츠 결제 승인 API 호출. 완료까지 평균 1.5초 소요(mock)
+  } catch() {
+    publishPaymentFailedEvent(paymentFailedEvent) // 결제 승인 처리 중 예외 발생시 결제실패 이벤트 발행
+  }
+  publishPaymentApprovedEvent(paymentApprovedEvent) // 정상적으로 결제 승인 시 결제승인 이벤트 발행
+}
+
+// PaymentEventHandler
+public void handlePaymentApprovedEvent(PaymentApprovedEvent event) {
+  savePayment(payment) // 결제 정보 저장
+  updateOrderState(PAYMENT_APPROVED) // 주문 상태를 '결제 승인'으로 변경
+}
+
+public void handlePaymentFailedEvent(PaymentFailedEvent event) {
+  updateOrderState(FAILED) // 주문 상태를 '실패'로 변경
+}
+
+```
+
+위처럼 결제 승인 요청 로직을 try-catch 문으로 감싸서 결제 승인이 올바르게 진행되면 결제승인 이벤트를 발행하고, 예외가 발생하면 결제실패 이벤트를 발행하여 후처리를 시도한다.
+메세지를 동기적으로 처리하는 경우와 비동기적으로 처리하는 경우의 성능 차이를 확인하기 위해 테스트를 진행했다.
+
+### 결제 승인 후작업 동기 메세지 처리
+- vUSER 300 테스트 결과
+![image](https://github.com/user-attachments/assets/d96cabe7-cc83-4acb-a5d0-338cfe4d5fae)
 
 
+- vUSER 400 테스트 결과
+![image](https://github.com/user-attachments/assets/ee0537d4-a3a7-4126-88ee-c747f6ed7e92)
 
-#로컬 맥 환경 성능 테스트
 
-## 결제 승인 후작업 비동기 메세지 처리
+### 결제 승인 후작업 비동기 메세지 처리
 - vUSER 300 테스트 결과
 ![image](https://github.com/user-attachments/assets/5d62a2a9-116f-4bb2-9cd0-43896a95e0d8)
 
@@ -178,11 +242,22 @@ vUSER : 198
 - vUSER 400 테스트 결과
 ![image](https://github.com/user-attachments/assets/10568eba-9ef7-4b42-9697-006b4228c74b)
 
-## 결제 승인 후작업 동기 메세지 처리
-- vUSER 300 테스트 결과
-![image](https://github.com/user-attachments/assets/d96cabe7-cc83-4acb-a5d0-338cfe4d5fae)
 
+성능 테스트 결과 확연한 차이를 확인할 수 있었다.
 
-- vUSER 400 테스트 결과
-![image](https://github.com/user-attachments/assets/ee0537d4-a3a7-4126-88ee-c747f6ed7e92)
+## 주문-결제 프로세스의 안정성 보장
+후처리 작업을 비동기적으로 처리함으로써 높은 성능 향상을 얻을 수 있었다. 하지만 아래와 같은 상황에 대한 대처가 필요했다.
+1. 주문 생성 성공, 결제 승인 요청 실패 -> 사용자에게 주문 실패 에러 응답
+2. 주문 생성 성공, 결제 승인 요청은 성공, 응답은 실패 -> 사용자에게 주문 실패 에러 응답, 결제는 승인될 수 있음
+3. 주문 생성 성공, 결제 승인 결과 응답, 결제승인 이벤트 발행 실패 -> 사용자에게 주문 실패 에러 응답, 결제는 승인될 수 있음
+4. 주문 생성 성공, 결제 승인 결과 응답, 결제승인 이벤트 발행 성공, 결제승인 이벤트 처리 실패 -> 사용자에게 주문 성공 응답, 결제 후처리 실패하여 데이터 누락 발생
+
+1번의 경우에는 사용자 입장에서는 주문이 실패하였고 결제도 시도하지 않았기 떄문에 정상적인 흐름으로 볼 수 있지만, 주문 생성 과정에서 차감된 재고를 복구하는 작업이 필요하다.
+2번과 3번의 경우에는 사용자 입장에서는 주문이 실패하였다는 응답은 받았는데, 실제 결제는 승인되어 돈은 빠져나가는 상황이 발생할 수 있다.
+4번의 경우에는 사용자 입장에서 정상적으로 주문이 성공하였고 결제도 완료되었는데, 추후 주문 조회 시 결제 정보 및 주문 상태가 변경되어있지 않은 것을 확인할 수 있다.
+
+이러한 상황은 트랜잭션이 분리되어 있고, 외부 API 요청을 포함하고 있기 때문에 당연하게 발생할 수 있는 상황들이지만 사용자의 돈을 다루는 로직이기 때문에 안정성을 보장해야 할 필요가 있었다.
+따라서 아래와 같은 해결방안을 도출하였다.
+1. 결제 후처리 작업에 재시도 로직 추가
+2. 배치 프로세스를 적용하여 
 
