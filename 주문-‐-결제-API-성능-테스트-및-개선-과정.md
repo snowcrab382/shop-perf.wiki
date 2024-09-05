@@ -176,7 +176,7 @@ Mac M2 Pro chip
 - RAM : 16GB
 
 
-## 결제 승인 후처리 비동기 EDA 로직으로 전환
+## 결제 승인 후처리 비동기 EDA 적용
 현재까지 구현된 주문-결제 로직은 아래와 같다.
 ```
 public void order(Request request) {
@@ -218,6 +218,7 @@ public void handlePaymentApprovedEvent(PaymentApprovedEvent event) {
 
 public void handlePaymentFailedEvent(PaymentFailedEvent event) {
   updateOrderState(FAILED) // 주문 상태를 '실패'로 변경
+  restoreStock(quantity) // 차감되었던 재고 복구
 }
 
 ```
@@ -259,5 +260,50 @@ public void handlePaymentFailedEvent(PaymentFailedEvent event) {
 이러한 상황은 트랜잭션이 분리되어 있고, 외부 API 요청을 포함하고 있기 때문에 당연하게 발생할 수 있는 상황들이지만 사용자의 돈을 다루는 로직이기 때문에 안정성을 보장해야 할 필요가 있었다.
 따라서 아래와 같은 해결방안을 도출하였다.
 1. 결제 후처리 작업에 재시도 로직 추가
-2. 배치 프로세스를 적용하여 
+2. Transactional Outbox Pattern 적용
+3. 주기적으로 outbox 테이블을 확인하여 메세지 발행을 시도하는 배치 프로세스 적용
+이러한 방법들로 주문-결제 서비스 간의 데이터 정합성을 확보하고, 결과적 일관성을 보장할 수 있도록 개선하였다. 개선한 대략적인 로직은 아래와 같다.
 
+```
+public void order(Request request) {
+  // 트랜잭션 1
+  createOrder(request) // request를 토대로 주문, 주문-상품 엔티티 생성
+  reduceStock(request.getQuantity()) // quantity만큼 재고 차감. 차감 불가 시 에러 발생(비관적 락)
+  createOutbox(outbox) // 주문에 대한 outbox 엔티티 생성. status는 READY
+
+  try {
+    // 트랜잭션 X
+    PaymentResponse paymentResponse = paymentApproveRequest(request.getPaymentInfo()) // 토스페이먼츠 결제 승인 API 호출. 완료까지 평균 1.5초 소요(mock)
+  } catch() {
+    publishPaymentFailedEvent(paymentFailedEvent) // 결제 승인 처리 중 예외 발생시 결제실패 이벤트 발행
+  }
+  publishPaymentApprovedEvent(paymentApprovedEvent) // 정상적으로 결제 승인 시 결제승인 이벤트 발행
+}
+
+// PaymentEventHandler
+@Retry
+public void handlePaymentApprovedEvent(PaymentApprovedEvent event) {
+  savePayment(payment) // 결제 정보 저장
+  updateOrderState(PAYMENT_APPROVED) // 주문 상태를 '결제 승인'으로 변경
+  updateOutboxStatus(DONE) // 주문에 대한 outbox 상태를 '완료'로 변경**
+}
+
+@Retry
+public void handlePaymentFailedEvent(PaymentFailedEvent event) {
+  updateOrderState(FAILED) // 주문 상태를 '실패'로 변경
+  restoreStock(quantity) // 차감되었던 재고 복구
+  updateOutboxStatus(DONE) // 주문에 대한 outbox 상태를 '완료'로 변경
+}
+
+// OrderPaymentBatch
+public void handleOrderPaymentOutbox() {
+  try {
+    retrieveOrderPayment(orderId) // 주문 ID를 이용해 토스페이먼츠로 주문 조회 API 요청. 주문이 존재하지 않으면 PaymentNotFound 예외 발생시킴
+  } catch(PaymentNotFound e) { 
+    publishPaymentFailedEvent(paymentApprovedEvent) // 주문이 존재하지 않으면 결제가 이루어지지 않은 것이므로 결제 실패 이벤트 발행
+  }
+  publishPaymentApprovedEvent(paymentApprovedEvent) // 주문이 존재한다면 결제가 완료된 것이므로 결제 성공 이벤트 발행
+}
+
+```
+이처럼 메세지를 핸들링하는 로직에는 실패 시 재시도할 수 있도록 구성하고, 주문 생성 트랜잭션 수행 시 outbox 엔티티를 저장한 후 결제 후처리 트랜잭션 수행 시 outbox 엔티티의 상태를 완료로 변경함으로써 정상적으로 주문이 생성되고 결제승인까지 성공된 요청에 대해 결과적 일관성을 제공할 수 있게 된다.
