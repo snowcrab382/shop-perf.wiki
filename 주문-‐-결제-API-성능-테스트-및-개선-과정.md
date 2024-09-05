@@ -107,5 +107,74 @@ DB : t3.micro RDS 1대
 vUSER : 34
 
 - 테스트 결과
+![image](https://github.com/user-attachments/assets/fc6ec8b5-334f-4ec1-8e8e-7beb227efd88)
+
+
+- 테스트 스펙
+
+WAS : t2.micro 인스턴스 1대
+
+DB : t3.micro RDS 1대
+
+vUSER : 105
+
+- 테스트 결과
+![image](https://github.com/user-attachments/assets/189603ba-da79-44a5-a95b-975f64fd4a24)
+
+- 테스트 스펙
+
+WAS : t2.micro 인스턴스 1대
+
+DB : t3.micro RDS 1대
+
+vUSER : 198
+
+- 테스트 결과
+![image](https://github.com/user-attachments/assets/56c70654-c750-4a04-a0e2-8ea40792801d)
 
 ### 결과 분석
+
+vUSER가 34일 때 테스트를 실행한 결과 위와 같이 문제가 발생하지 않아서, 곧바로 vUSER를 105로 늘려 테스트를 진행하였다.
+
+vUSER가 105인 상황에서도 EC2, RDS의 지표를 계속 모니터링한 결과 특별히 크게 부하가 발생하는 지점이 없어서 더 많은 요청을 감당할 수 있을 것이라고 판단했다.
+
+따라서 vUser를 200으로 늘려 테스트를 실시했고, 여전히 안정적인 결과를 얻었다. 하지만 해당 테스트를 실시하던 중 아래와 같이 EC2 인스턴스 지표에 부하가 발생하는 것을 확인했다.
+![image](https://github.com/user-attachments/assets/67ab59ec-946a-4c61-a4b0-246da046e6ec)
+
+이처럼 CPU와 메모리 사용량이 80~90%까지 상승하는 것을 확인하였고, 수많은 API 중 하나를 수행하는데 서버의 자원이 이만큼 필요로 한다는 것은 동시에 실행되는 다른 API의 성능 하락으로 이
+
+어지고 머지 않아 서버가 다운되는 상황까지 발생할 수 있다고 판단하였다.
+
+따라서 EC2 인스턴스의 부하를 감소시키기 위해 scale-out을 실시하고 앞단에 로드밸런서를 붙여 요청을 분산시켰을 때 상황을 확인하고자 하였다.
+
+## EC2 인스턴스 scale-out
+### 성능 테스트 결과
+
+- 테스트 스펙
+
+WAS : t2.micro 인스턴스 1대 -> 3대로 증량
+
+DB : t3.micro RDS 1대
+
+vUSER : 198
+
+- 테스트 결과
+![image](https://github.com/user-attachments/assets/d1fb2372-71c5-4d14-983c-af363c930e05)
+
+### 결과 분석
+
+
+
+
+
+
+#로컬 맥 환경 성능 테스트
+
+## 결제 승인 후작업 비동기 메세지 처리
+- 테스트 결과
+![image](https://github.com/user-attachments/assets/10568eba-9ef7-4b42-9697-006b4228c74b)
+
+## 결제 승인 후작업 동기 메세지 처리
+- 테스트 결과
+![image](https://github.com/user-attachments/assets/ee0537d4-a3a7-4126-88ee-c747f6ed7e92)
+
